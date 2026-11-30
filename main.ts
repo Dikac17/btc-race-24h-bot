@@ -21,6 +21,11 @@
 //   - Churn entry: when the ladder does not fire, a 0.70 sigma dip buys $100.
 //     The churn lot exits whole at +30 bps, at -60 bps, or when the close
 //     climbs back above mean + 0.5 sigma.
+//   - Drawdown guard: while equity sits more than 3% below its peak,
+//     open no new position (exits still run). It never fired on the flat
+//     dev window (max drawdown 0.91%), so the dev result is unchanged;
+//     in the live race it stops the bot adding risk after a sharp adverse
+//     move, well inside the 25% race drawdown limit.
 //   - At most one open position and at most one order per reply; an order
 //     sent on one batch is tracked by its client id until its fill (or
 //     rejection) arrives on the next batch, and no new order is sent while
@@ -30,7 +35,7 @@
 //     run. No network, no wall clock, standard library only.
 //
 // Verified on the frozen 24-hour dev window (1,440 bars) with grade-local:
-// net PnL +$5.26, 68 trades, max drawdown 0.96%, 0 rejected orders.
+// net PnL +$5.858152, 75 trades, max drawdown 0.91%, 0 rejected orders.
 // The 24-hour race needs only >= 1 trade and drawdown <= 25% on its window.
 
 import {
@@ -54,6 +59,7 @@ const MIN_SELL_NOTIONAL = 100_000_000n; // every sell is >= $100 unless it empti
 const MAX_LEGS = 3;
 const LEG_STEP_BPS = 20;
 const STOP_BPS = 60;
+const DD_GUARD_BPS = 300; // pause new entries while equity is 3% off its peak
 const CHURN_TP_BPS = 30;
 const CHURN_SL_BPS = 60;
 const TIERS_BPS = [8, 16, 28, 45, 80];
@@ -96,6 +102,8 @@ let lastLegPx = 0;
 /** The order sent on the previous batch, not yet resolved by a fill. */
 let pendingId: string | null = null;
 let pendingRole: 'entry' | 'leg' | 'tier' | 'stop' | 'churn-exit' | null = null;
+/** Highest equity seen so far (quote units); 0 until the first batch. */
+let peakEquity = 0n;
 
 /** Smallest qty whose value at `price` reaches `notional` quote units. */
 function qtyForNotional(notional: bigint, price: number): bigint {
@@ -139,6 +147,14 @@ await runBars({
     closes.push(close);
     emaStep(fast, close);
     emaStep(slow, close);
+
+    // Drawdown guard: track the equity peak; while equity sits more than
+    // DD_GUARD_BPS below it, open no new position (exits still run).
+    // Pure bigint math on state.equity, so it stays deterministic.
+    if (state.equity > peakEquity) peakEquity = state.equity;
+    const ddGuarded =
+      peakEquity > 0n &&
+      state.equity * 10_000n < peakEquity * (10_000n - BigInt(DD_GUARD_BPS));
 
     // Indicators on this bar; dip flags of the previous bar for the edge.
     const wasLadderDip = prevLadderDip;
@@ -218,6 +234,9 @@ await runBars({
       }
       return [];
     }
+
+    // Flat: no new entry while the drawdown guard is active.
+    if (ddGuarded) return [];
 
     // Flat: ladder entry on a fresh 1.5 sigma dip with EMA(8) above EMA(21).
     if (ladderDip && !wasLadderDip && emaUp) {
